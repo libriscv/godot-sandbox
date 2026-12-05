@@ -30,6 +30,28 @@ option(RISCV_BINARY_TRANSLATION "" ON)
 # background compiler would suppress asmjit and would compile during play.
 set(RISCV_LIBTCC OFF CACHE BOOL "" FORCE)
 
+# libriscv's interpreter dispatch in assembly: NASM on x86-64 (ELF and MinGW),
+# the C++ compiler on AArch64 (neither Windows nor Apple). Emscripten builds
+# get the WebAssembly dispatch from libriscv on their own.
+set(ASM_DISPATCH_HOST_SUPPORTED OFF)
+if (NOT CMAKE_SIZEOF_VOID_P EQUAL 4 AND NOT MSVC AND NOT APPLE AND NOT EMSCRIPTEN)
+	if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|X86_64|AMD64|amd64)$")
+		find_program(NASM_EXECUTABLE nasm)
+		if (NASM_EXECUTABLE)
+			set(ASM_DISPATCH_HOST_SUPPORTED ON)
+		else()
+			message(WARNING "nasm not found: libriscv uses the C++ dispatch")
+		endif()
+	elseif (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
+		AND NOT WIN32 AND NOT MINGW_TOOLCHAIN)
+		set(ASM_DISPATCH_HOST_SUPPORTED ON)
+	endif()
+endif()
+option(RISCV_ASM_DISPATCH "" ${ASM_DISPATCH_HOST_SUPPORTED})
+if (RISCV_ASM_DISPATCH)
+	set(RISCV_EXPERIMENTAL ON CACHE BOOL "" FORCE)
+endif()
+
 add_subdirectory(libriscv/lib libriscv)
 target_compile_definitions(riscv PUBLIC
 	RISCV_SYSCALLS_MAX=600

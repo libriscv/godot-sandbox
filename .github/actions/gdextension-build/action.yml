@@ -23,7 +23,7 @@ inputs:
     default: '.scons-cache/'
     description: Scons cache folder name, relative to each scons directory. Must not contain relative path signifiers (. or ..). Must be a transparent path part (empty or 'path/to/directory/', ending in a slash).
   em_version:
-    default: 3.1.62
+    default: 4.0.11
     description: Emscripten version.
   em-cache-directory:
     default: emsdk-cache
@@ -90,6 +90,13 @@ runs:
       if: ${{ inputs.platform == 'windows' }}
       with:
         version: 12.2.0
+    # libriscv's x86-64 assembly dispatch (not in upstream godot-cpp-template)
+    - name: Windows - NASM
+      if: ${{ inputs.platform == 'windows' && inputs.arch == 'x86_64' }}
+      shell: bash
+      run: |
+        choco install nasm -y --no-progress
+        echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
 # Dependencies of godot
     # Use python 3.x release (works cross platform)
     - name: Set up Python 3.x

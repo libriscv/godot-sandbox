@@ -21,7 +21,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y gcc-14 g++-14 cmake git ccache
+          sudo apt install -y gcc-14 g++-14 cmake git ccache nasm
 
       - name: '🚧 CCache setup'
         uses: hendrikmuhs/ccache-action@v1.2

@@ -38,6 +38,7 @@ jobs:
           cmake:p
           ccache:p
           ninja:p
+          nasm:p
 
     - name: '🚧 CCache setup'
       uses: hendrikmuhs/ccache-action@v1.2

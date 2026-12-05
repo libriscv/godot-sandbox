@@ -55,6 +55,10 @@ jobs:
       - name: Install SCons
         run: pip install scons==4.4.0
 
+      - name: Install NASM
+        if: ${{ matrix.arch == 'x86_64' }}
+        run: sudo apt-get update -qq && sudo apt-get install -y nasm
+
       # See .github/actions/gdextension-build: a fixed key is never written
       # back, so it must roll per run, and the week stamp bounds growth.
       - name: Cache epoch

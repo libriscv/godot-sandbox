@@ -112,7 +112,61 @@ librisc_sources = [
     "ext/libriscv/lib/libriscv/tr_api.cpp",
     "ext/libriscv/lib/libriscv/tr_emit.cpp",
     "ext/libriscv/lib/libriscv/tr_translate.cpp",
+    "ext/libriscv/lib/libriscv/wasm/wasm_emit.cpp",
 ]
+
+# libriscv's interpreter dispatch: generated WebAssembly on the web, assembly on
+# x86-64 and AArch64, the threaded C++ dispatch everywhere else. The settings
+# must match src/libriscv_settings.h: RV64 only, with the C extension.
+libriscv_dir = "ext/libriscv/lib/libriscv/"
+libriscv_gen_dir = "src/gen/libriscv{}/".format(env["suffix"])
+
+def assembled_object(target, source, command):
+    objects = env.Command(target, source, command)
+    # SharedLibrary refuses objects not marked as built for a shared library.
+    for obj in objects:
+        obj.attributes.shared = 1
+    return objects
+
+if env["platform"] == "web":
+    wasm_dispatch = env.Command(
+        [libriscv_gen_dir + "rv64wasm_dispatch.s", libriscv_gen_dir + "rv64wasm_layout.h"],
+        [libriscv_dir + "wasm/dispatch_rv64.py", libriscv_dir + "fused_pairs.inc"],
+        '"{}" ${{SOURCES[0]}} --compressed 1 --translator 1 --asmjit 0 --fcsr 0'
+        " --nanboxing 0 --arena-bits 0 --fused ${{SOURCES[1]}}"
+        " -o ${{TARGETS[0]}} --header ${{TARGETS[1]}}".format(sys.executable),
+    )
+    librisc_sources += [
+        libriscv_dir + "wasm/wasm_dispatch.cpp",
+        # The compile flags carry -pthread, so the object's features match the rest.
+        assembled_object(libriscv_gen_dir + "rv64wasm_dispatch.o", wasm_dispatch[0], "$CXX $CCFLAGS -c $SOURCE -o $TARGET"),
+    ]
+    env.Append(CPPDEFINES=["RISCV_WASM_DISPATCH"])
+    env.Prepend(CPPPATH=[libriscv_gen_dir])
+else:
+    asm_dispatch_command = None
+    if env["arch"] == "x86_64" and env["platform"] in ("linux", "android", "windows"):
+        nasm = env.WhereIs("nasm")
+        if nasm:
+            asm_dispatch_source = libriscv_dir + "amd64/dispatch_rv.nasm"
+            asm_format = "-f win64" if env["platform"] == "windows" else "-f elf64"
+            asm_dispatch_command = '"{}" {} {{defines}} -I{} $SOURCE -o $TARGET'.format(nasm, asm_format, libriscv_dir)
+        else:
+            print("nasm not found: libriscv uses the C++ dispatch")
+    elif env["arch"] == "arm64" and env["platform"] in ("linux", "android"):
+        asm_dispatch_source = libriscv_dir + "arm64/dispatch_rv.S"
+        asm_dispatch_command = "$CXX $CCFLAGS -c -x assembler-with-cpp {{defines}} -I{} $SOURCE -o $TARGET".format(libriscv_dir)
+    if asm_dispatch_command:
+        # COUNTING=1 is CPU::simulate, COUNTING=0 CPU::simulate_inaccurate.
+        for counting in (0, 1):
+            defines = "-DXLEN=64 -DCOUNTING={} -DCOMPRESSED=1 -DARENA_BITS=0".format(counting)
+            librisc_sources.append(assembled_object(
+                libriscv_gen_dir + "dispatch_rv64_{}.o".format(counting),
+                [asm_dispatch_source, libriscv_dir + "fused_pairs.inc"],
+                asm_dispatch_command.format(defines=defines),
+            ))
+        librisc_sources.append(libriscv_dir + "amd64/asm_dispatch.cpp")
+        env.Append(CPPDEFINES=["RISCV_ASM_DISPATCH"])
 
 if env["platform"] == "windows":
     librisc_sources += [

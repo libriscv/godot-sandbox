@@ -112,6 +112,13 @@ Two backends; only one built per target:
 `has_feature_jit()` covers either backend. `is_jit()` is true for segments
 still being compiled; poll `is_binary_translated()` to confirm code landed.
 
+Interpreter dispatch: NASM on x86-64 (Linux, Android, MinGW), the C++ compiler
+on AArch64 (Linux, Android), generated WebAssembly on web
+(`wasm/dispatch_rv64.py`); threaded C++ elsewhere. CMake: `RISCV_ASM_DISPATCH`
+(forces `RISCV_EXPERIMENTAL`), Emscripten picks WASM itself. SCons hardcodes the
+generator settings to match `src/libriscv_settings.h`. No `nasm` → C++ dispatch
+with a warning. x86-64 asm falls back at run time without BMI2/AVX/FMA.
+
 ## Guest memory checks
 
 Decided at load by `unchecked_memory_wanted()` (`sandbox.h`), reported by

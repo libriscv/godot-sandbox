@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-multilib g++-multilib
+          sudo apt-get install -y gcc-multilib g++-multilib nasm
 
       - name: 🔗 GDExtension Build Single
         uses: ./.github/actions/gdextension-build
