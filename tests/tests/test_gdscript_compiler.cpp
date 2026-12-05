@@ -286,6 +286,19 @@ PUBLIC Variant class_bind_under_restrictions()
 	return Nil;
 }
 
+MAKE_SYSCALL(ECALL_VCLONE, void, sys_vclone_slot, const void *, Variant *);
+
+// Names the scoped slot load() left its Resource in.
+PUBLIC Variant clone_a_loaded_resource()
+{
+	Dictionary d = Dictionary::Create();
+	loadv("res://icon.svg");
+	const struct { int32_t type, pad; int64_t index, unused; } slot{ Variant::OBJECT, 0, int64_t(d.get_variant_index()) + 1, 0 };
+	Variant clone;
+	sys_vclone_slot(&slot, &clone);
+	return Nil;
+}
+
 // Off for a shipping build; the @test functions never reach codegen.
 PUBLIC Variant set_emit_tests(bool enabled)
 {

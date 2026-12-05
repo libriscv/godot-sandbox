@@ -9066,6 +9066,85 @@ func rerandomize():
 	s.queue_free()
 
 
+func test_object_serialization_is_refused_by_restrictions():
+	var s = _compile_and_load("""
+func parse(text):
+	return str_to_var(text)
+
+func write(value):
+	return var_to_str(value)
+
+func decode(bytes, objects):
+	return bytes.decode_var(0, objects)
+
+func decode_size(bytes):
+	return bytes.decode_var_size(0, true)
+
+func has_encoded(bytes):
+	return bytes.has_encoded_var(0, true)
+
+func encode(bytes, value):
+	return bytes.encode_var(0, value, true)
+
+func bound(bytes):
+	return Callable.create(bytes, "decode_var").call(0, true)
+
+func deep(container, mode):
+	return container.duplicate_deep(mode)
+
+func deep_default(container):
+	return container.duplicate_deep()
+
+func deep_bound(container):
+	return Callable.create(container, "duplicate_deep").call(0)
+""", 400000)
+	if s == null:
+		return
+	s.restrictions = true
+
+	assert_eq(s.vmcallv("parse", "[1, \"two\", Vector2(3, 4)]"), [1, "two", Vector2(3, 4)])
+	assert_eq(s.vmcallv("write", {"a": [1, 2]}), var_to_str({"a": [1, 2]}))
+	assert_eq(s.vmcallv("decode", var_to_bytes(42), false), 42)
+
+	var node := Node.new()
+	var bytes := var_to_bytes_with_objects(node)
+	node.free()
+	var orphans := Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT)
+	var before := s.get_exceptions()
+
+	for text in ['Object(Node,"name":"x")', 'Object(Timer,"wait_time":5, oops',
+			'[Object(Node,"name":"y")]', 'Resource("res://project.godot")']:
+		s.vmcallv("parse", text)
+		assert_engine_error("Exception: utility(): str_to_var() of an Object or Resource is refused under restrictions")
+	assert_eq(s.get_exceptions(), before + 4, "restricted str_to_var() should refuse objects and resources")
+
+	for value in [self, [1, [self]], {self: 1}, {1: self}]:
+		s.vmcallv("write", value)
+		assert_engine_error("Exception: utility(): var_to_str() of an Object is refused under restrictions")
+	assert_eq(s.get_exceptions(), before + 8, "restricted var_to_str() should refuse objects")
+
+	var calls := [["decode", bytes, true], ["decode_size", bytes], ["has_encoded", bytes],
+			["encode", PackedByteArray([0, 0, 0, 0]), 1], ["bound", bytes]]
+	var methods := ["decode_var", "decode_var_size", "has_encoded_var", "encode_var", "decode_var"]
+	for i in calls.size():
+		s.callv("vmcallv", calls[i])
+		assert_engine_error("PackedByteArray objects refused under restrictions: " + methods[i])
+		assert_engine_error("PackedByteArray objects refused under restrictions: " + methods[i])
+	assert_eq(s.get_exceptions(), before + 13, "restricted PackedByteArray calls should refuse objects")
+
+	assert_eq(s.vmcallv("deep", [1, [2]], 0), [1, [2]])
+	assert_eq(s.vmcallv("deep", {"a": [1]}, 0), {"a": [1]})
+	for call in [["deep_default", [1]], ["deep", [1], 1], ["deep", {"a": 1}, 2], ["deep_default", {}], ["deep_bound", []]]:
+		s.callv("vmcallv", call)
+		assert_engine_error("Resource duplication refused under restrictions: duplicate_deep")
+		assert_engine_error("Resource duplication refused under restrictions: duplicate_deep")
+	assert_eq(s.get_exceptions(), before + 18, "restricted duplicate_deep() should refuse to duplicate Resources")
+
+	assert_eq(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT), orphans,
+		"a refused call should construct nothing")
+	s.queue_free()
+
+
 # @GlobalScope enums (Side, Corner, Error, Key). A member is a compile-time
 # integer -- the enum itself never reaches the guest.
 func test_global_enumerations():
@@ -13055,6 +13134,24 @@ func test_sgd_the_bind_syscall_is_refused_while_restricted():
 	assert_eq(s.get_exceptions(), before + 1, "a restricted Sandbox refuses the bind")
 	assert_engine_error("Sandbox: a restricted program cannot attach a script to an engine object.")
 	assert_engine_error("Exception: class_bind: refused while restricted")
+	s.queue_free()
+
+func test_sgd_cloning_an_object_slot_is_refused_while_restricted():
+	var open : Sandbox = Sandbox.new()
+	open.set_program(Sandbox_TestsTests)
+	var before := open.get_exceptions()
+	open.vmcallv("clone_a_loaded_resource")
+	assert_eq(open.get_exceptions(), before, "an unrestricted Sandbox clones the slot")
+	open.queue_free()
+
+	var s : Sandbox = Sandbox.new()
+	s.set_program(Sandbox_TestsTests)
+	s.restrictions = true
+	s.set_resource_allowed_callback(func(_sandbox, _path): return true)
+	before = s.get_exceptions()
+	s.vmcallv("clone_a_loaded_resource")
+	assert_eq(s.get_exceptions(), before + 1, "a restricted Sandbox refuses to duplicate an Object")
+	assert_engine_error("Exception: Variant::clone(): duplicating an Object is refused under restrictions")
 	s.queue_free()
 
 func test_sgd_a_nested_class_survives_a_reload():

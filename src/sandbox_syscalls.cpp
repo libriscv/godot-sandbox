@@ -525,6 +525,34 @@ static void check_signal_call(const Sandbox &emu, const Variant &signal_variant,
 	}
 }
 
+static int byte_array_objects_flag(std::string_view method) {
+	if (method == "decode_var" || method == "decode_var_size" || method == "has_encoded_var")
+		return 1;
+	if (method == "encode_var")
+		return 2;
+	return -1;
+}
+
+static void check_byte_array_call(const Sandbox &emu, std::string_view method,
+		const Variant **args, int argc) {
+	const int flag = byte_array_objects_flag(method);
+	if (LIKELY(flag < 0 || flag >= argc) || emu.is_fully_unrestricted())
+		return;
+	if (args[flag]->booleanize())
+		refuse_by_name("PackedByteArray objects refused under restrictions: ",
+				String::utf8(method.data(), method.size()));
+}
+
+// duplicate_deep() defaults to RESOURCE_DEEP_DUPLICATE_INTERNAL (only NONE avoids Resources)
+static void check_container_call(const Sandbox &emu, std::string_view method,
+		const Variant **args, int argc) {
+	if (LIKELY(method != "duplicate_deep") || emu.is_fully_unrestricted())
+		return;
+	if (argc < 1 || args[0]->operator int64_t() != 0)
+		refuse_by_name("Resource duplication refused under restrictions: ",
+				String::utf8(method.data(), method.size()));
+}
+
 static void check_callable_create(const Sandbox &emu, const Variant &target, const Variant &name_arg) {
 	const String name = name_arg;
 	switch (variant_type(target)) {
@@ -536,6 +564,16 @@ static void check_callable_create(const Sandbox &emu, const Variant &target, con
 			const CharString utf8 = name.utf8();
 			check_signal_call(emu, target, std::string_view(utf8.get_data(), utf8.length()), nullptr, 0);
 		} break;
+		case Variant::PACKED_BYTE_ARRAY: {
+			const CharString utf8 = name.utf8();
+			if (byte_array_objects_flag(std::string_view(utf8.get_data(), utf8.length())) >= 0)
+				refuse_by_name("PackedByteArray objects refused under restrictions: ", name);
+		} break;
+		case Variant::ARRAY:
+		case Variant::DICTIONARY:
+			if (name == "duplicate_deep")
+				refuse_by_name("Resource duplication refused under restrictions: ", name);
+			break;
 		default:
 			break;
 	}
@@ -577,6 +615,10 @@ static inline void variant_or_object_call(Sandbox &emu, Variant *vcall,
 
 	if (UNLIKELY(vtype == Variant::SIGNAL)) {
 		check_signal_call(emu, *vcall, method_name, argptrs, argc);
+	} else if (UNLIKELY(vtype == Variant::PACKED_BYTE_ARRAY)) {
+		check_byte_array_call(emu, method_name, argptrs, argc);
+	} else if (vtype == Variant::ARRAY || vtype == Variant::DICTIONARY) {
+		check_container_call(emu, method_name, argptrs, argc);
 	}
 
 	GDExtensionCallError error;
@@ -1009,6 +1051,41 @@ static double utility_math_op(Utility_Op op, const double args[8]) {
 	throw std::runtime_error("Invalid utility operation: " + std::to_string(int(op)));
 }
 
+static bool variant_holds_object(const Variant &value, int depth = 0) {
+	switch (variant_type(value)) {
+		case Variant::OBJECT:
+			return value.get_validated_object() != nullptr;
+		case Variant::ARRAY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Array array = value;
+			for (int64_t i = 0; i < array.size(); i++) {
+				if (variant_holds_object(array[i], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		case Variant::DICTIONARY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Dictionary dict = value;
+			const Array keys = dict.keys();
+			for (int64_t i = 0; i < keys.size(); i++) {
+				const Variant key = keys[i];
+				if (variant_holds_object(key, depth + 1) || variant_holds_object(dict[key], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+static bool text_may_construct(const String &text) {
+	return text.contains("Object") || text.contains("Resource");
+}
+
 // Godot's len(): the number of elements, for the Variants that have one.
 static int64_t utility_len(const Variant &value) {
 	const Variant::Type type = variant_type(value);
@@ -1209,14 +1286,22 @@ APICALL(api_utility) {
 					PENALIZE(20'000);
 					vres->create(emu, UtilityFunctions::hash(*arg(0)));
 					break;
-				case Utility_Op::VAR_TO_STR:
+				case Utility_Op::VAR_TO_STR: {
 					PENALIZE(50'000);
-					vres->create(emu, UtilityFunctions::var_to_str(*arg(0)));
+					BorrowedVariant value = arg(0);
+					if (UNLIKELY(!emu.is_fully_unrestricted()) && variant_holds_object(*value))
+						throw std::runtime_error("utility(): var_to_str() of an Object is refused under restrictions");
+					vres->create(emu, UtilityFunctions::var_to_str(*value));
 					break;
-				case Utility_Op::STR_TO_VAR:
+				}
+				case Utility_Op::STR_TO_VAR: {
 					PENALIZE(50'000);
-					vres->create(emu, UtilityFunctions::str_to_var(*arg(0)));
+					const String text = *arg(0);
+					if (UNLIKELY(!emu.is_fully_unrestricted()) && text_may_construct(text))
+						throw std::runtime_error("utility(): str_to_var() of an Object or Resource is refused under restrictions");
+					vres->create(emu, UtilityFunctions::str_to_var(text));
 					break;
+				}
 				case Utility_Op::VAR_TO_BYTES:
 					PENALIZE(50'000);
 					vres->create(emu, UtilityFunctions::var_to_bytes(*arg(0)));
@@ -2139,6 +2224,8 @@ APICALL(api_vclone) {
 	if (vret_addr != 0) {
 		// Find scoped Variant and clone it.
 		const Variant &var = get_scoped_variant_or_throw(emu, vp->v.i, "Variant::clone");
+		if (UNLIKELY(variant_type(var) == Variant::OBJECT) && !emu.is_fully_unrestricted())
+			throw std::runtime_error("Variant::clone(): duplicating an Object is refused under restrictions");
 		const unsigned index = emu.create_scoped_variant(var.duplicate());
 		// Duplicate the Variant and store the index in the guest memory.
 		GuestVariant *vret = machine.memory.memarray<GuestVariant>(vret_addr, 1);
