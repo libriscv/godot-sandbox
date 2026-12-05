@@ -9097,6 +9097,21 @@ func deep_default(container):
 
 func deep_bound(container):
 	return Callable.create(container, "duplicate_deep").call(0)
+
+func hashed(value):
+	return hash(value)
+
+func to_bytes(value):
+	return var_to_bytes(value)
+
+func method_hash(container):
+	return container.hash()
+
+func encode_plain(bytes, value):
+	return bytes.encode_var(0, value, false)
+
+func hash_bound(container):
+	return Callable.create(container, "hash").call()
 """, 400000)
 	if s == null:
 		return
@@ -9140,8 +9155,184 @@ func deep_bound(container):
 		assert_engine_error("Resource duplication refused under restrictions: duplicate_deep")
 	assert_eq(s.get_exceptions(), before + 18, "restricted duplicate_deep() should refuse to duplicate Resources")
 
+	var shared := []
+	for i in 60:
+		shared = [shared, shared]
+	s.vmcallv("write", shared)
+	assert_engine_error("Exception: utility(): var_to_str() of a container too large to walk is refused under restrictions")
+	assert_eq(s.get_exceptions(), before + 19, "a shared container too large to walk should be refused")
+
+	assert_eq(s.vmcallv("hashed", [1, {"a": 2}]), hash([1, {"a": 2}]))
+	assert_eq(s.vmcallv("to_bytes", [1, {"a": 2}]), var_to_bytes([1, {"a": 2}]))
+	assert_eq(s.vmcallv("method_hash", {"a": [1]}), {"a": [1]}.hash())
+	var small := PackedByteArray()
+	small.resize(16)
+	assert_eq(s.vmcallv("encode_plain", small, 7), small.encode_var(0, 7, false))
+	s.vmcallv("hashed", shared)
+	assert_engine_error("utility(): hash() of a container too large to walk is refused under restrictions")
+	s.vmcallv("to_bytes", shared)
+	assert_engine_error("utility(): var_to_bytes() of a container too large to walk is refused under restrictions")
+	s.vmcallv("method_hash", shared)
+	assert_engine_error("Exception: hash() of a container too large to walk is refused under restrictions")
+	s.vmcallv("encode_plain", small, shared)
+	assert_engine_error("encode_var() of a container too large to walk is refused under restrictions")
+	s.vmcallv("hash_bound", [])
+	assert_engine_error("Container method reference refused under restrictions: hash")
+	assert_engine_error("Container method reference refused under restrictions: hash")
+	assert_eq(s.get_exceptions(), before + 24, "hash() and var_to_bytes() should refuse a container too large to walk")
+
 	assert_eq(Performance.get_monitor(Performance.OBJECT_ORPHAN_NODE_COUNT), orphans,
 		"a refused call should construct nothing")
+	s.queue_free()
+
+
+func test_shared_containers_are_refused_by_restrictions():
+	var s = _compile_and_load("""
+func stringify(v):
+	return str(v)
+
+func printed(v):
+	print(v)
+
+func equal(a, b):
+	return a == b
+
+func less(a, b):
+	return a < b
+
+func contains(a, b):
+	return a in b
+
+func formatted(v):
+	return "%s" % [v]
+
+func packed(v):
+	return PackedStringArray(v)
+
+func deep_copy(v):
+	return v.duplicate(true)
+
+func shallow_copy(v):
+	return v.duplicate()
+
+func sliced(v):
+	return v.slice(0, 2, 1, true)
+
+func found(container, v):
+	return container.find(v)
+
+func sorted(container):
+	container.sort()
+	return container
+
+func keyed(d, k):
+	return d.has(k)
+
+func indexed(d, k):
+	return d[k]
+
+func joined(parts):
+	return ",".join(parts)
+
+func bound_find(container):
+	return Callable.create(container, "find")
+
+func hashed(v):
+	return hash(v)
+
+func copied(d):
+	return Dictionary(d)
+
+func joined_bound(parts):
+	return Callable.create(",", "join").call(parts)
+
+func keyed_bound(d, k):
+	return Callable.create(d, "get").call(k)
+""", 400000)
+	if s == null:
+		return
+	s.restrictions = true
+
+	var small := [1, [2, 3], {"a": [4]}]
+	assert_eq(s.vmcallv("stringify", small), str(small))
+	assert_eq(s.vmcallv("equal", small, [1, [2, 3], {"a": [4]}]), true)
+	assert_eq(s.vmcallv("less", [1, [2]], [1, [3]]), true)
+	assert_eq(s.vmcallv("contains", [2, 3], small), true)
+	assert_eq(s.vmcallv("formatted", small), "%s" % [small])
+	assert_eq(s.vmcallv("packed", ["a", [1]]), PackedStringArray(["a", [1]]))
+	assert_eq(s.vmcallv("deep_copy", small), small)
+	assert_eq(s.vmcallv("sliced", small), small.slice(0, 2, 1, true))
+	assert_eq(s.vmcallv("found", small, [2, 3]), 1)
+	assert_eq(s.vmcallv("sorted", [[2], [1]]), [[1], [2]])
+	assert_eq(s.vmcallv("keyed", {[1]: 2}, [1]), true)
+	assert_eq(s.vmcallv("indexed", {[1]: 2}, [1]), 2)
+	assert_eq(s.vmcallv("joined", ["a", [1]]), ",".join(PackedStringArray(["a", [1]])))
+	assert_eq(s.vmcallv("joined_bound", ["a", "b"]), "a,b")
+	assert_eq(s.vmcallv("keyed_bound", {1: 2}, 1), 2)
+
+	# Size alone is not amplification: every element is walked once.
+	var big := range(100000)
+	var rows := []
+	for i in 1000:
+		rows.append([i % 7, i])
+	var chain := []
+	for i in 40:
+		chain = [chain]
+	assert_eq(s.vmcallv("hashed", big), hash(big))
+	assert_true(s.vmcallv("stringify", big) == str(big))
+	var sorted_rows := rows.duplicate()
+	sorted_rows.sort()
+	assert_true(s.vmcallv("sorted", rows.duplicate()) == sorted_rows)
+	assert_eq(s.vmcallv("stringify", chain), str(chain))
+	assert_eq(s.vmcallv("equal", chain, chain.duplicate(true)), true)
+
+	var shared := []
+	var twin := []
+	for i in 60:
+		shared = [shared, shared]
+		twin = [twin, twin]
+	var before := s.get_exceptions()
+	# Unequal sizes and identity answer without descending, and a shallow copy does not descend at all.
+	assert_eq(s.vmcallv("equal", shared, [1]), false)
+	assert_eq(s.vmcallv("equal", shared, shared), true)
+	assert_eq(s.vmcallv("shallow_copy", shared).size(), 2)
+	assert_eq(s.vmcallv("copied", {"a": shared}).size(), 1)
+	assert_eq(s.get_exceptions(), before)
+
+	# Array ordering compares each nested level twice, shared or not.
+	var deep := []
+	var deep_twin := []
+	for i in 40:
+		deep = [deep]
+		deep_twin = [deep_twin]
+
+	var calls := [
+		[["stringify", shared], "utility(): str()"],
+		[["printed", shared], "print()"],
+		[["equal", shared, twin], "Variant::evaluate()"],
+		[["less", shared, twin], "Variant::evaluate()"],
+		[["contains", shared, [twin]], "Variant::evaluate()"],
+		[["formatted", shared], "Variant::evaluate()"],
+		[["packed", [shared]], "PackedStringArray()"],
+		[["deep_copy", shared], "duplicate()"],
+		[["sliced", shared], "slice()"],
+		[["found", [twin], shared], "find()"],
+		[["sorted", [shared, twin]], "sort()"],
+		[["keyed", {}, shared], "has()"],
+		[["indexed", {1: 2}, shared], "Variant::get()"],
+		[["joined", [shared]], "join()"],
+		[["joined_bound", [shared]], "call()"],
+		[["less", deep, deep_twin], "Variant::evaluate()"],
+		[["sorted", [deep, deep_twin]], "sort()"],
+	]
+	for call in calls:
+		s.callv("vmcallv", call[0])
+		assert_engine_error(call[1] + " of a container too large to walk is refused under restrictions")
+	assert_eq(s.get_exceptions(), before + calls.size(), "every engine walk should refuse a shared container")
+
+	s.vmcallv("bound_find", [])
+	assert_engine_error("Container method reference refused under restrictions: find")
+	assert_engine_error("Container method reference refused under restrictions: find")
 	s.queue_free()
 
 
