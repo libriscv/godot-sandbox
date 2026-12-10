@@ -680,7 +680,13 @@ IRProgram CodeGenerator::generate(const Program& program) {
 			} else {
 				// Not a compile-time constant: evaluate it at startup.
 				const size_t before = target.ir.instructions.size();
+				m_freeze_literals = global.is_const;
 				int reg = gen_expr(global.initializer.get(), target);
+				m_freeze_literals = false;
+				if (global.is_const && !is_container_literal(global.initializer.get()) &&
+					is_freezable(get_register_type(target, reg), get_register_struct(target, reg))) {
+					freeze_container(reg, target);
+				}
 				if (m_global_traits[i] != nullptr) {
 					reg = require_trait_value(reg, *m_global_traits[i],
 						"global '" + global.name + "'", target, global.line, global.column,
@@ -728,6 +734,16 @@ IRProgram CodeGenerator::generate(const Program& program) {
 
 			if (global.is_const && ir_global.init_type != IRGlobalVar::InitType::RUNTIME) {
 				m_global_const_values[global.name] = ir_global;
+			}
+
+			if (folded && global.is_const && (ir_global.init_type == IRGlobalVar::InitType::EMPTY_ARRAY ||
+				ir_global.init_type == IRGlobalVar::InitType::EMPTY_DICT)) {
+				const int reg = alloc_register(target);
+				target.ir.instructions.emplace_back(IROpcode::LOAD_GLOBAL, IRValue::reg(reg),
+					IRValue::imm(static_cast<int64_t>(i)));
+				freeze_container(reg, target);
+				free_register(target, reg);
+				target_has_init = true;
 			}
 
 			if (global.is_const) {
@@ -7838,7 +7854,29 @@ int CodeGenerator::gen_array_literal(const ArrayLiteralExpr* expr, FunctionConte
 		free_register(func, reg);
 	}
 
+	if (m_freeze_literals) {
+		freeze_container(result_reg, func);
+	}
 	return result_reg;
+}
+
+bool CodeGenerator::is_container_literal(const Expr* expr) {
+	return dynamic_cast<const ArrayLiteralExpr*>(expr) != nullptr ||
+		dynamic_cast<const DictionaryLiteralExpr*>(expr) != nullptr;
+}
+
+bool CodeGenerator::is_freezable(IRInstruction::TypeHint type, const StructDecl* structure) {
+	return (type == Variant::ARRAY || type == Variant::DICTIONARY) &&
+		(structure == nullptr || !structure->is_class);
+}
+
+void CodeGenerator::freeze_container(int reg, FunctionContext& func) {
+	const int result_reg = alloc_register(func);
+	IRInstruction vcall(IROpcode::VCALL);
+	vcall.operands = { IRValue::reg(result_reg), IRValue::reg(reg),
+		ir_str("make_read_only"), IRValue::imm(0) };
+	func.ir.instructions.push_back(std::move(vcall));
+	free_register(func, result_reg);
 }
 
 int CodeGenerator::gen_dictionary_literal(const DictionaryLiteralExpr* expr, FunctionContext& func) {
@@ -7871,6 +7909,9 @@ int CodeGenerator::gen_dictionary_literal(const DictionaryLiteralExpr* expr, Fun
 		free_register(func, reg);
 	}
 
+	if (m_freeze_literals) {
+		freeze_container(result_reg, func);
+	}
 	return result_reg;
 }
 

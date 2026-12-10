@@ -249,6 +249,11 @@ static const StringName &script_source_property() {
 void SafeGDScript::_get_property_list(List<PropertyInfo> *p_list) const {
 	p_list->push_back(PropertyInfo(Variant::STRING, script_source_property(),
 			PROPERTY_HINT_NONE, String(), PROPERTY_USAGE_NO_EDITOR | PROPERTY_USAGE_INTERNAL));
+	for (const gdscript::PropertySignature &property : properties) {
+		if (property.is_static) {
+			p_list->push_back(property_info(property));
+		}
+	}
 }
 bool SafeGDScript::_get(const StringName &p_name, Variant &r_ret) const {
 	if (p_name == script_source_property()) {

@@ -280,6 +280,9 @@ private:
 		const std::vector<int>& arg_regs, FunctionContext& func);
 	int gen_index(const IndexExpr* expr, FunctionContext& func);
 	int gen_array_literal(const ArrayLiteralExpr* expr, FunctionContext& func);
+	static bool is_container_literal(const Expr* expr);
+	static bool is_freezable(IRInstruction::TypeHint type, const StructDecl* structure);
+	void freeze_container(int reg, FunctionContext& func);
 	int gen_dictionary_literal(const DictionaryLiteralExpr* expr, FunctionContext& func);
 
 	// Every diagnostic names its source position.
@@ -584,6 +587,7 @@ private:
 	// Forward references read NIL; rejected at this boundary.
 	size_t m_globals_lowered = 0;
 	bool m_members_in_scope = true;
+	bool m_freeze_literals = false;
 	bool m_in_static_function = false;
 	std::vector<bool> m_global_is_member;
 	void reject_static_member_access(const std::string& name, int line, int column) const;
