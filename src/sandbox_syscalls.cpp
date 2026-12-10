@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <godot_cpp/classes/class_db_singleton.hpp>
@@ -59,9 +60,6 @@ static bool safegdscript_nominal_uses(godot::Object *,
 namespace riscv {
 extern std::unordered_map<std::string, std::function<uint64_t()>> global_singleton_list;
 
-// The largest number of elements a guest may ask an array-like Variant to hold. Godot
-// treats an allocation failure as fatal, so a length the guest invented has to be
-// rejected here rather than discovered when the allocator gives up.
 static constexpr int64_t MAX_ARRAY_ELEMENTS = 16'777'216;
 
 godot::Object *get_object_from_address(const Sandbox &emu, uint64_t addr) {
@@ -157,9 +155,7 @@ static inline void object_callp(godot::Object *obj, const Variant **args, int ar
 }
 
 // Scratch space for arguments that have to be materialized as real Variants.
-// godot::Variant has a non-trivial constructor and destructor, so an array of them
-// costs 8 constructions and 8 destructions per call even when nothing is passed.
-// This constructs exactly the slots that are used, and unwinds them on the way out.
+// godot::Variant has a non-trivial constructor and destructor
 template <unsigned CAPACITY>
 struct VariantScratchN {
 	static constexpr unsigned MAX = CAPACITY;
@@ -228,7 +224,6 @@ static inline godot::Object *class_instance_base(Sandbox &emu, const Variant &v)
 	if (variant_type(base) != Variant::OBJECT) {
 		return nullptr;
 	}
-	// Resolved the way an OBJECT argument is, so a restricted Sandbox still decides.
 	return get_object_from_address(emu,
 			Sandbox::object_handle_from_id(Sandbox::engine_object_id(base.operator godot::Object *())));
 }
@@ -382,162 +377,12 @@ static String by_name_property(std::string_view method, const Variant &arg) {
 	return arg;
 }
 
-static constexpr int64_t WALK_BUDGET = 1 << 16;
-static constexpr int64_t WALK_PENALTY = 10;
-static constexpr int WALK_DEPTH = 1024;
-
-static inline bool is_container(Variant::Type type) {
-	return type == Variant::ARRAY || type == Variant::DICTIONARY;
-}
-
-static inline const void *container_identity(const Variant &value) {
-	return *reinterpret_cast<const void *const *>(&reinterpret_cast<const GDNativeVariant *>(value._native_ptr())->value);
-}
-
-enum class WalkRefusal { NONE, OBJECT, COSTLY };
-
-/// @brief Walk shared containers once per reference, and compare nested Arrays twice per level
-class VariantWalk {
-public:
-	VariantWalk(bool objects, bool ordered) : m_objects(objects), m_ordered(ordered) {}
-
-	WalkRefusal walk(const Variant &value, int64_t weight = 1, int depth = 0) {
-		const Variant::Type type = variant_type(value);
-		if (type == Variant::OBJECT)
-			return m_objects && value.get_validated_object() != nullptr ? WalkRefusal::OBJECT : WalkRefusal::NONE;
-		if (LIKELY(!is_container(type)) || depth > WALK_DEPTH)
-			return WalkRefusal::NONE;
-		const bool repeat = !m_seen.insert(container_identity(value)).second;
-		const int64_t size = type == Variant::ARRAY ? variant_container<Array>(value).size()
-				: variant_container<Dictionary>(value).size();
-		m_steps += size;
-		m_budget -= size * (repeat ? weight : weight - 1);
-		if (m_budget < 0)
-			return WalkRefusal::COSTLY;
-		const int64_t next = m_ordered ? weight * 2 : 1;
-		if (type == Variant::ARRAY)
-			return walk_elements(variant_container<Array>(value), next, depth + 1);
-		const Dictionary &dict = variant_container<Dictionary>(value);
-		const WalkRefusal refusal = walk_elements(dict.keys(), next, depth + 1);
-		return refusal != WalkRefusal::NONE ? refusal : walk_elements(dict.values(), next, depth + 1);
-	}
-
-	WalkRefusal walk_elements(const Array &array, int64_t weight, int depth) {
-		const int64_t size = array.size();
-		for (int64_t i = 0; i < size; i++) {
-			const WalkRefusal refusal = walk(array[i], weight, depth);
-			if (refusal != WalkRefusal::NONE)
-				return refusal;
-		}
-		return WalkRefusal::NONE;
-	}
-
-	int64_t steps() const { return m_steps; }
-
-private:
-	const bool m_objects;
-	const bool m_ordered;
-	int64_t m_budget = WALK_BUDGET;
-	int64_t m_steps = 0;
-	std::unordered_set<const void *> m_seen;
-};
-
-static void finish_walk(Sandbox &emu, const VariantWalk &walk, WalkRefusal refusal, std::string_view what) {
-	machine_t &machine = emu.machine();
-	PENALIZE(WALK_PENALTY * walk.steps());
-	if (refusal == WalkRefusal::OBJECT)
-		throw std::runtime_error(std::string(what) + "() of an Object is refused under restrictions");
-	if (refusal == WalkRefusal::COSTLY)
-		throw std::runtime_error(std::string(what) + "() of a container too large to walk is refused under restrictions");
-}
-
-static void check_variant_walk(Sandbox &emu, const Variant &value, std::string_view what, bool objects = false) {
-	if (LIKELY(emu.is_fully_unrestricted()))
-		return;
-	if (LIKELY(!objects && !is_container(variant_type(value))))
-		return;
-	VariantWalk walk(objects, false);
-	finish_walk(emu, walk, walk.walk(value), what);
-}
-
-static void check_variant_walks(Sandbox &emu, const Variant *const *args, int argc, std::string_view what) {
-	if (LIKELY(emu.is_fully_unrestricted()))
-		return;
-	for (int i = 0; i < argc; i++)
-		check_variant_walk(emu, *args[i], what);
-}
-
-/// @brief Array ordering has no recursion limit: elements and operands are compared
-static void check_ordered_walk(Sandbox &emu, const Array *elements, const Variant *const *operands, int count,
-		std::string_view what) {
-	if (LIKELY(emu.is_fully_unrestricted()))
-		return;
-	VariantWalk walk(false, true);
-	WalkRefusal refusal = elements != nullptr ? walk.walk_elements(*elements, 1, 1) : WalkRefusal::NONE;
-	for (int i = 0; i < count && refusal == WalkRefusal::NONE; i++)
-		refusal = walk.walk(*operands[i]);
-	finish_walk(emu, walk, refusal, what);
-}
-
-static String checked_string(Sandbox &emu, const GuestVariant &gv, std::string_view what) {
-	const BorrowedVariant value(emu, gv);
-	check_variant_walk(emu, *value, what);
-	return value->operator String();
-}
-
-/// @brief Typed containers convert stores, and Array to PackedStringArray stringifies
-static void check_typed_store(Sandbox &emu, const Variant &target, const Variant &value, std::string_view what) {
-	if (LIKELY(emu.is_fully_unrestricted() || !is_container(variant_type(value))))
-		return;
-	const Variant::Type type = variant_type(target);
-	if (type == Variant::ARRAY ? variant_container<Array>(target).is_typed()
-			: type == Variant::DICTIONARY && variant_container<Dictionary>(target).is_typed())
-		check_variant_walk(emu, value, what);
-}
-
-/// @brief Engine methods that serialize their arguments
-static bool object_method_walks_arguments(std::string_view method) {
-	return method == "stringify" || method == "to_native" || method == "from_native" ||
-			method == "variant_to_base64" || method == "store_var" || method == "put_var" ||
-			method == "class_call_static";
-}
-
-enum class ContainerWalk { NONE, SELF, ORDER, DEEP, SEARCH, KEY };
-
-static bool one_of(std::string_view method, std::initializer_list<std::string_view> names) {
-	for (const std::string_view name : names) {
-		if (method == name)
-			return true;
-	}
-	return false;
-}
-
-// Array/Dictionary methods the engine answers by comparing, hashing or copying nested containers.
-// Higher-order methods hand every element to a Callable that may do the same.
-static ContainerWalk container_method_walk(Variant::Type type, std::string_view method) {
-	if (one_of(method, { "hash", "duplicate_deep", "map", "filter", "reduce", "any", "all", "sort_custom",
-			"find_custom", "rfind_custom", "bsearch_custom" }))
-		return ContainerWalk::SELF;
-	if (one_of(method, { "sort", "max", "min", "bsearch" }))
-		return ContainerWalk::ORDER;
-	if (method == "duplicate" || method == "slice")
-		return ContainerWalk::DEEP;
-	if (type == Variant::ARRAY)
-		return one_of(method, { "has", "find", "rfind", "count", "erase" })
-				? ContainerWalk::SEARCH : ContainerWalk::NONE;
-	if (method == "find_key" || method == "recursive_equal")
-		return ContainerWalk::SEARCH;
-	return one_of(method, { "has", "get", "get_or_add", "set", "erase", "has_all", "merge", "merged", "assign" })
-			? ContainerWalk::KEY : ContainerWalk::NONE;
-}
-
 static void check_method_reference(const Sandbox &emu, godot::Object *obj, const String &name) {
 	if (UNLIKELY(!emu.is_allowed_method(obj, name)))
 		refuse_by_name("Method reference not allowed: ", name);
 	if (UNLIKELY(!emu.is_fully_unrestricted())) {
 		const CharString utf8 = name.utf8();
-		const std::string_view view(utf8.get_data(), utf8.length());
-		if (by_name_method(view).kind != ByName::NONE || object_method_walks_arguments(view))
+		if (by_name_method(std::string_view(utf8.get_data(), utf8.length())).kind != ByName::NONE)
 			refuse_by_name("Method reference not allowed under restrictions: ", name);
 	}
 }
@@ -557,8 +402,7 @@ static void check_connected_callable(const Sandbox &emu, const Variant &arg) {
 		refuse_by_name("Banned method connected: ", name);
 	if (UNLIKELY(!emu.is_fully_unrestricted())) {
 		const CharString utf8 = name.utf8();
-		const std::string_view view(utf8.get_data(), utf8.length());
-		if (by_name_method(view).kind != ByName::NONE || object_method_walks_arguments(view))
+		if (by_name_method(std::string_view(utf8.get_data(), utf8.length())).kind != ByName::NONE)
 			refuse_by_name("Banned method connected under restrictions: ", name);
 	}
 }
@@ -617,19 +461,7 @@ static void check_by_name_call(const Sandbox &emu, godot::Object *obj, std::stri
 	}
 }
 
-/// @brief Object methods convert their arguments to the declared parameter types, stringifying a container
-static void check_object_call(Sandbox &emu, godot::Object *obj, std::string_view method_name,
-		const GuestVariant *args, int argc) {
-	BorrowedVariantScratch scratch;
-	const Variant *argptrs[gdscript::CallABI::MAX_ARGUMENTS];
-	for (int i = 0; i < argc; i++)
-		argptrs[i] = scratch.emplace(emu, args[i]);
-	check_variant_walks(emu, argptrs, argc, method_name);
-	if (by_name_method(method_name).kind != ByName::NONE)
-		check_by_name_call(emu, obj, method_name, argptrs, argc);
-}
-
-/// @brief Call a method on an Object, after checking that the sandbox allows it
+/// @brief Call a method on an Object, after checking that the sandbox allows it.
 static inline void object_call_checked(Sandbox &emu, godot::Object *obj,
 		Sandbox::CachedNameRef &cached_method, std::string_view method_name,
 		const GuestVariant *args, int argc, CallResult &result, bool native_only = false) {
@@ -637,8 +469,14 @@ static inline void object_call_checked(Sandbox &emu, godot::Object *obj,
 		ERR_PRINT("Variant::call(): Method not allowed: " + cached_method->variant.operator String());
 		throw std::runtime_error("Variant::call(): Method not allowed: " + std::string(method_name));
 	}
-	if (UNLIKELY(!emu.is_fully_unrestricted()))
-		check_object_call(emu, obj, method_name, args, argc);
+	if (UNLIKELY(!emu.is_fully_unrestricted()) &&
+			by_name_method(method_name).kind != ByName::NONE) {
+		BorrowedVariantScratch scratch;
+		const Variant *argptrs[gdscript::CallABI::MAX_ARGUMENTS];
+		for (int i = 0; i < argc; i++)
+			argptrs[i] = scratch.emplace(emu, args[i]);
+		check_by_name_call(emu, obj, method_name, argptrs, argc);
+	}
 	object_call(emu, obj, cached_method.get(), method_name, args, argc, result, native_only);
 }
 
@@ -701,43 +539,74 @@ static void check_byte_array_call(const Sandbox &emu, std::string_view method,
 				String::utf8(method.data(), method.size()));
 }
 
-static void check_container_call(Sandbox &emu, Variant::Type type, const Variant &self, std::string_view method,
-		const Variant **args, int argc) {
+static constexpr int ORDERED_NESTING_MAX = 100;
+
+/// @brief Array::operator< has no recursion limit
+class ArrayNesting {
+public:
+	bool exceeds(const Variant &value) { return height(value, 0) < 0; }
+
+private:
+	int height(const Variant &value, int depth) {
+		if (variant_type(value) != Variant::ARRAY)
+			return 0;
+		const Array &array = variant_container<Array>(value);
+		const int64_t size = array.size();
+		int64_t first = 0;
+		while (first < size && variant_type(array[first]) != Variant::ARRAY)
+			first++;
+		if (LIKELY(first == size))
+			return depth < ORDERED_NESTING_MAX ? 1 : -1;
+		const void *id = *reinterpret_cast<const void *const *>(
+				&reinterpret_cast<const GDNativeVariant *>(value._native_ptr())->value);
+		if (auto it = m_height.find(id); it != m_height.end())
+			return depth + it->second <= ORDERED_NESTING_MAX ? it->second : -1;
+		if (depth >= ORDERED_NESTING_MAX || !m_path.insert(id).second)
+			return -1;
+		int result = 1;
+		for (int64_t i = first; i < size; i++) {
+			const int child = height(array[i], depth + 1);
+			if (child < 0)
+				return -1;
+			result = std::max(result, child + 1);
+		}
+		m_path.erase(id);
+		m_height.emplace(id, result);
+		return result;
+	}
+
+	std::unordered_set<const void *> m_path;
+	std::unordered_map<const void *, int> m_height;
+};
+
+static void check_ordered(const Sandbox &emu, const Variant *const *values, int count, std::string_view what) {
+	if (LIKELY(emu.is_fully_unrestricted()))
+		return;
+	ArrayNesting nesting;
+	for (int i = 0; i < count; i++) {
+		if (nesting.exceeds(*values[i]))
+			refuse_by_name("Ordering of a cyclic or deeply nested Array refused under restrictions: ",
+					String::utf8(what.data(), what.size()));
+	}
+}
+
+static bool is_ordering_method(std::string_view method) {
+	return method == "sort" || method == "min" || method == "max" || method == "bsearch";
+}
+
+static void check_container_call(const Sandbox &emu, Variant::Type type, const Variant &self,
+		std::string_view method, const Variant **args, int argc) {
 	if (LIKELY(emu.is_fully_unrestricted()))
 		return;
 	// duplicate_deep() defaults to RESOURCE_DEEP_DUPLICATE_INTERNAL (only NONE avoids Resources)
 	if (method == "duplicate_deep" && (argc < 1 || args[0]->operator int64_t() != 0))
 		refuse_by_name("Resource duplication refused under restrictions: ",
 				String::utf8(method.data(), method.size()));
-	for (int i = 0; i < argc; i++)
-		check_typed_store(emu, self, *args[i], method);
-	switch (container_method_walk(type, method)) {
-		case ContainerWalk::NONE:
-			return;
-		case ContainerWalk::SELF:
-			check_variant_walk(emu, self, method);
-			return;
-		case ContainerWalk::ORDER: {
-			const Array keys = type == Variant::DICTIONARY ? variant_container<Dictionary>(self).keys() : Array();
-			check_ordered_walk(emu, type == Variant::ARRAY ? &variant_container<Array>(self) : &keys,
-					args, method == "bsearch" ? std::min(argc, 1) : 0, method);
-			return;
-		}
-		case ContainerWalk::DEEP: {
-			const int deep = method == "duplicate" ? 0 : 3;
-			if (deep < argc && args[deep]->booleanize())
-				check_variant_walk(emu, self, method);
-			return;
-		}
-		case ContainerWalk::SEARCH:
-			if (argc >= 1 && is_container(variant_type(*args[0]))) {
-				check_variant_walk(emu, self, method);
-				check_variant_walk(emu, *args[0], method);
-			}
-			return;
-		case ContainerWalk::KEY:
-			check_variant_walks(emu, args, std::min(argc, 1), method);
-			return;
+	if (is_ordering_method(method)) {
+		// Dictionary::sort() orders its keys
+		const Variant keys = type == Variant::DICTIONARY ? Variant(variant_container<Dictionary>(self).keys()) : Variant();
+		const Variant *values[] = { type == Variant::DICTIONARY ? &keys : &self, argc > 0 ? args[0] : &keys };
+		check_ordered(emu, values, method == "bsearch" ? 2 : 1, method);
 	}
 }
 
@@ -758,15 +627,13 @@ static void check_callable_create(const Sandbox &emu, const Variant &target, con
 				refuse_by_name("PackedByteArray objects refused under restrictions: ", name);
 		} break;
 		case Variant::ARRAY:
-		case Variant::DICTIONARY: {
-			const CharString utf8 = name.utf8();
-			const std::string_view view(utf8.get_data(), utf8.length());
-			if (view == "duplicate_deep")
+		case Variant::DICTIONARY:
+			if (name == "duplicate_deep")
 				refuse_by_name("Resource duplication refused under restrictions: ", name);
-			const ContainerWalk walk = container_method_walk(variant_type(target), view);
-			if (walk != ContainerWalk::NONE && walk != ContainerWalk::KEY)
-				refuse_by_name("Container method reference refused under restrictions: ", name);
-		} break;
+			// The Array can change after the Callable is made, so ordering is refused outright
+			if (is_ordering_method(name.utf8().get_data()))
+				refuse_by_name("Ordering method reference refused under restrictions: ", name);
+			break;
 		default:
 			break;
 	}
@@ -810,11 +677,9 @@ static inline void variant_or_object_call(Sandbox &emu, Variant *vcall,
 		check_signal_call(emu, *vcall, method_name, argptrs, argc);
 	} else if (UNLIKELY(vtype == Variant::PACKED_BYTE_ARRAY)) {
 		check_byte_array_call(emu, method_name, argptrs, argc);
-	}
-	if (vtype == Variant::ARRAY || vtype == Variant::DICTIONARY)
+	} else if (vtype == Variant::ARRAY || vtype == Variant::DICTIONARY) {
 		check_container_call(emu, vtype, *vcall, method_name, argptrs, argc);
-	else
-		check_variant_walks(emu, argptrs, argc, method_name);
+	}
 
 	GDExtensionCallError error;
 	variant_callp(vcall, method_sn, argptrs, argc, result, error);
@@ -915,7 +780,6 @@ APICALL(api_print) {
 	for (unsigned i = 0; i < len; i++) {
 		args[i] = scratch.emplace(emu, array_ptr[i]);
 	}
-	check_variant_walks(emu, args, len, "print");
 	// A zero-argument print() still prints an empty line, as it does in GDScript.
 	emu.print(args, len);
 }
@@ -943,7 +807,6 @@ APICALL(api_print_channel) {
 	for (unsigned i = 0; i < len; i++) {
 		args[i] = scratch.emplace(emu, array_ptr[i]);
 	}
-	check_variant_walks(emu, args, len, "print");
 	const Print_Channel print_channel = Print_Channel(channel);
 	if (print_channel == Print_Channel::PUSH_ERROR ||
 			print_channel == Print_Channel::PUSH_WARNING) {
@@ -1248,6 +1111,37 @@ static double utility_math_op(Utility_Op op, const double args[8]) {
 	throw std::runtime_error("Invalid utility operation: " + std::to_string(int(op)));
 }
 
+static bool variant_holds_object(const Variant &value, int depth = 0) {
+	switch (variant_type(value)) {
+		case Variant::OBJECT:
+			return value.get_validated_object() != nullptr;
+		case Variant::ARRAY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Array array = value;
+			for (int64_t i = 0; i < array.size(); i++) {
+				if (variant_holds_object(array[i], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		case Variant::DICTIONARY: {
+			if (UNLIKELY(depth >= 64))
+				return true;
+			const Dictionary dict = value;
+			const Array keys = dict.keys();
+			for (int64_t i = 0; i < keys.size(); i++) {
+				const Variant key = keys[i];
+				if (variant_holds_object(key, depth + 1) || variant_holds_object(dict[key], depth + 1))
+					return true;
+			}
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
 static bool text_may_construct(const String &text) {
 	return text.contains("Object") || text.contains("Resource");
 }
@@ -1330,7 +1224,7 @@ static double utility_to_float(const Variant &value) {
 	}
 }
 
-static inline String utility_stringify(Sandbox &emu, const GuestVariant &gv) {
+static inline String utility_stringify(const Sandbox &emu, const GuestVariant &gv) {
 	// Scalars are already in guest memory. Format int/float directly instead of
 	// round-tripping through a temporary Variant. Uses the engine formatter.
 	switch (gv.type) {
@@ -1341,9 +1235,7 @@ static inline String utility_stringify(Sandbox &emu, const GuestVariant &gv) {
 		default:
 			break;
 	}
-	const BorrowedVariant value(emu, gv);
-	check_variant_walk(emu, *value, "utility(): str");
-	return value->operator String();
+	return BorrowedVariant(emu, gv)->operator String();
 }
 
 APICALL(api_utility) {
@@ -1450,17 +1342,15 @@ APICALL(api_utility) {
 					break;
 
 				// Serialization and identity. Host-only: engine Variant encoding.
-				case Utility_Op::HASH: {
+				case Utility_Op::HASH:
 					PENALIZE(20'000);
-					BorrowedVariant value = arg(0);
-					check_variant_walk(emu, *value, "utility(): hash");
-					vres->create(emu, UtilityFunctions::hash(*value));
+					vres->create(emu, UtilityFunctions::hash(*arg(0)));
 					break;
-				}
 				case Utility_Op::VAR_TO_STR: {
 					PENALIZE(50'000);
 					BorrowedVariant value = arg(0);
-					check_variant_walk(emu, *value, "utility(): var_to_str", true);
+					if (UNLIKELY(!emu.is_fully_unrestricted()) && variant_holds_object(*value))
+						throw std::runtime_error("utility(): var_to_str() of an Object is refused under restrictions");
 					vres->create(emu, UtilityFunctions::var_to_str(*value));
 					break;
 				}
@@ -1472,13 +1362,10 @@ APICALL(api_utility) {
 					vres->create(emu, UtilityFunctions::str_to_var(text));
 					break;
 				}
-				case Utility_Op::VAR_TO_BYTES: {
+				case Utility_Op::VAR_TO_BYTES:
 					PENALIZE(50'000);
-					BorrowedVariant value = arg(0);
-					check_variant_walk(emu, *value, "utility(): var_to_bytes");
-					vres->create(emu, UtilityFunctions::var_to_bytes(*value));
+					vres->create(emu, UtilityFunctions::var_to_bytes(*arg(0)));
 					break;
-				}
 				case Utility_Op::BYTES_TO_VAR:
 					PENALIZE(50'000);
 					vres->create(emu, UtilityFunctions::bytes_to_var(*arg(0)));
@@ -1489,11 +1376,8 @@ APICALL(api_utility) {
 					break;
 				case Utility_Op::TYPE_CONVERT:
 					PENALIZE(20'000);
-					{
-						const BorrowedVariant value = arg(0);
-						check_variant_walk(emu, *value, "utility(): type_convert");
-						vres->create(emu, UtilityFunctions::type_convert(*value, *arg(1)));
-					}
+					vres->create(emu, UtilityFunctions::type_convert(
+							*arg(0), *arg(1)));
 					break;
 				case Utility_Op::ERROR_STRING:
 					PENALIZE(10'000);
@@ -1576,9 +1460,7 @@ APICALL(api_utility) {
 				case Utility_Op::ORD: {
 					PENALIZE(10'000);
 					// Godot refuses anything but a single character and answers 0.
-					const BorrowedVariant value = arg(0);
-					check_variant_walk(emu, *value, "utility(): ord");
-					const String text = value->operator String();
+					const String text = arg(0)->operator String();
 					if (text.length() != 1) {
 						ERR_PRINT("ord(): Expected a string of length 1 (a character)");
 						vres->create(emu, Variant(int64_t(0)));
@@ -1649,7 +1531,7 @@ static void vcall_impl(machine_t &machine, bool super) {
 	static constexpr std::string_view static_prefix = "__safegdscript_static__:";
 	if (vp->type == Variant::STRING) {
 		BorrowedVariant receiver(emu, *vp);
-		const CharString utf8 = variant_type(*receiver) == Variant::STRING ? receiver->operator String().utf8() : CharString();
+		const CharString utf8 = receiver->operator String().utf8();
 		const std::string_view receiver_name(utf8.get_data(), utf8.length());
 		if (receiver_name.starts_with(static_prefix)) {
 			const std::string type_name(receiver_name.substr(static_prefix.size()));
@@ -1665,7 +1547,6 @@ static void vcall_impl(machine_t &machine, bool super) {
 					!emu.is_fully_unrestricted() && method_name == "create")) {
 				check_callable_create(emu, *argptrs[0], *argptrs[1]);
 			}
-			check_variant_walks(emu, argptrs, args_size, method_name);
 			GDExtensionCallError error;
 			internal::gdextension_interface_variant_call_static(
 				static_cast<GDExtensionVariantType>(type), cached_method->sname._native_ptr(),
@@ -1799,41 +1680,6 @@ static std::runtime_error invalid_variant_operands(int p_operator, int p_left_ty
 			variant_operator_name(p_operator) + "'");
 }
 
-// Equality descends only into distinct containers of one size (`in` and `%` always do)
-static void check_operator_walk(Sandbox &emu, int op, const Variant &a, const Variant &b) {
-	const Variant::Type ta = variant_type(a);
-	const Variant::Type tb = variant_type(b);
-	switch (op) {
-		case Variant::OP_EQUAL:
-		case Variant::OP_NOT_EQUAL:
-			if (ta != tb || !is_container(ta) || container_identity(a) == container_identity(b) ||
-					utility_len(a) != utility_len(b))
-				return;
-			break;
-		case Variant::OP_LESS:
-		case Variant::OP_LESS_EQUAL:
-		case Variant::OP_GREATER:
-		case Variant::OP_GREATER_EQUAL:
-			if (is_container(ta) && is_container(tb)) {
-				const Variant *operands[] = { &a, &b };
-				check_ordered_walk(emu, nullptr, operands, 2, "Variant::evaluate");
-			}
-			return;
-		case Variant::OP_IN:
-			if (!is_container(ta))
-				return;
-			break;
-		case Variant::OP_MODULE:
-			if (ta == Variant::STRING || ta == Variant::STRING_NAME)
-				check_variant_walk(emu, b, "Variant::evaluate");
-			return;
-		default:
-			return;
-	}
-	check_variant_walk(emu, a, "Variant::evaluate");
-	check_variant_walk(emu, b, "Variant::evaluate");
-}
-
 APICALL(api_veval) {
 	auto [op, ap, bp, retp] = machine.sysargs<int, GuestVariant *, GuestVariant *, GuestVariant *>();
 	auto &emu = riscv::emu(machine);
@@ -1870,8 +1716,11 @@ APICALL(api_veval) {
 
 	const BorrowedVariant a(emu, *ap);
 	const BorrowedVariant b(emu, *bp);
-	if (UNLIKELY(!emu.is_fully_unrestricted()))
-		check_operator_walk(emu, op, *a, *b);
+	if (op >= Variant::OP_LESS && op <= Variant::OP_GREATER_EQUAL &&
+			variant_type(*a) == Variant::ARRAY && variant_type(*b) == Variant::ARRAY) {
+		const Variant *operands[] = { &*a, &*b };
+		check_ordered(emu, operands, 2, "Variant::evaluate");
+	}
 
 	// Shifting two integers. Variant::evaluate() refuses a negative operand,
 	// but it is not the path GDScript runs: with the types known the engine
@@ -1938,8 +1787,6 @@ APICALL(api_vconstruct) {
 		for (int i = 0; i < argc; i++) {
 			argptrs[i] = scratch.emplace(emu, args[i]);
 		}
-		if (!is_container(Variant::Type(type)) || argc > 1)
-			check_variant_walks(emu, argptrs, argc, "Variant constructor");
 	}
 
 	CallResult result;
@@ -2898,7 +2745,7 @@ APICALL(api_obj) {
 		} break;
 		case Object_Op::GET: { // Get a property of the object.
 			GuestVariant *var = machine.memory.memarray<GuestVariant>(gvar, 2);
-			String name = checked_string(emu, var[0], "Object::get");
+			String name = var[0].toVariant(emu).operator String();
 			if (UNLIKELY(!emu.is_allowed_property(obj, name, false))) {
 				ERR_PRINT("Banned property accessed: " + name);
 				throw std::runtime_error("Banned property accessed");
@@ -2907,14 +2754,12 @@ APICALL(api_obj) {
 		} break;
 		case Object_Op::SET: { // Set a property of the object.
 			GuestVariant *var = machine.memory.memarray<GuestVariant>(gvar, 2);
-			String name = checked_string(emu, var[0], "Object::set");
+			String name = var[0].toVariant(emu).operator String();
 			if (UNLIKELY(!emu.is_allowed_property(obj, name, true))) {
 				ERR_PRINT("Banned property set: " + name);
 				throw std::runtime_error("Banned property set");
 			}
-			const BorrowedVariant value(emu, var[1]);
-			check_variant_walk(emu, *value, "Object::set");
-			obj->set(name, *value);
+			obj->set(name, var[1].toVariant(emu));
 		} break;
 		case Object_Op::GET_PROPERTY_LIST: {
 			if (UNLIKELY(!emu.is_allowed_method(obj, "get_property_list"))) {
@@ -2935,8 +2780,8 @@ APICALL(api_obj) {
 		case Object_Op::CONNECT: {
 			GuestVariant *vars = machine.memory.memarray<GuestVariant>(gvar, 3);
 			godot::Object *target = get_object_from_address(emu, vars[0].v.i);
-			const String signal_name = checked_string(emu, vars[1], "Object::connect");
-			const String method_name = checked_string(emu, vars[2], "Object::connect");
+			const String signal_name = vars[1].toVariant(emu).operator String();
+			const String method_name = vars[2].toVariant(emu).operator String();
 			// Check connect() on the object, and also the method on the target, as
 			// connecting is a deferred way of calling that method on the target.
 			if (UNLIKELY(!emu.is_allowed_method(obj, "connect"))) {
@@ -2950,8 +2795,8 @@ APICALL(api_obj) {
 		case Object_Op::DISCONNECT: {
 			GuestVariant *vars = machine.memory.memarray<GuestVariant>(gvar, 3);
 			godot::Object *target = get_object_from_address(emu, vars[0].v.i);
-			const String signal_name = checked_string(emu, vars[1], "Object::disconnect");
-			const String method_name = checked_string(emu, vars[2], "Object::disconnect");
+			const String signal_name = vars[1].toVariant(emu).operator String();
+			const String method_name = vars[2].toVariant(emu).operator String();
 			if (UNLIKELY(!emu.is_allowed_method(obj, "disconnect"))) {
 				ERR_PRINT("Banned method called: disconnect");
 				throw std::runtime_error("Banned method called: disconnect");
@@ -3070,9 +2915,7 @@ APICALL(api_obj_property_set) {
 		throw std::runtime_error("Banned property set: " + std::string(method));
 	}
 
-	const BorrowedVariant value(emu, *g_value);
-	check_variant_walk(emu, *value, "Object::set");
-	obj->set(prop_name, *value);
+	obj->set(prop_name, *BorrowedVariant(emu, *g_value));
 }
 
 APICALL(api_obj_callp) {
@@ -3098,9 +2941,6 @@ APICALL(api_obj_callp) {
 		ERR_PRINT("Banned method called: " + method->variant.operator String());
 		throw std::runtime_error("Banned method called: " + std::string(method_view.substr(0, g_method_len)));
 	}
-
-	if (UNLIKELY(!emu.is_fully_unrestricted()))
-		check_object_call(emu, obj, method_view.substr(0, g_method_len), g_args, args_size);
 
 	if (!deferred) {
 		CallResult result;
@@ -3278,7 +3118,7 @@ APICALL(api_node) {
 				throw std::runtime_error("Banned property set: name");
 			}
 			GuestVariant *var = machine.memory.memarray<GuestVariant>(gvar, 1);
-			node->set_name(checked_string(emu, *var, "Node::set_name"));
+			node->set_name(var->toVariant(emu));
 		} break;
 		case Node_Op::GET_PATH: {
 			// Check if getting the path is allowed.
@@ -3649,13 +3489,10 @@ APICALL(api_throw) {
 	const String exception_type = String::utf8(type.data(), type.size());
 	String error_string;
 	GuestVariant *var = vaddr != 0 ? machine.memory.memarray<GuestVariant>(vaddr, 1) : nullptr;
-	std::optional<BorrowedVariant> value;
-	if (var != nullptr && (var->type == Variant::STRING || var->type == Variant::STRING_NAME))
-		value.emplace(riscv::emu(machine), *var);
-	const Variant::Type value_type = value ? variant_type(**value) : Variant::NIL;
 
-	if (value_type == Variant::STRING || value_type == Variant::STRING_NAME) {
-		error_string = "Sandbox exception in " + exception_type + ": " + (*value)->operator String();
+	if (var != nullptr && (var->type == Variant::STRING || var->type == Variant::STRING_NAME)) {
+		error_string = "Sandbox exception in " + exception_type + ": " +
+				var->toVariant(riscv::emu(machine)).operator String();
 	} else if (var != nullptr) {
 		error_string = "Sandbox exception of type " + exception_type + ": " +
 				String::utf8(msg.data(), msg.size()) + " for Variant of type " + itos(var->type);
@@ -3717,18 +3554,12 @@ APICALL(api_array_ops) {
 	};
 
 	switch (op) {
-		case Array_Op::PUSH_BACK: {
-			const BorrowedVariant value = operand();
-			check_typed_store(emu, var_array, *value, "Array::push_back");
-			array.push_back(*value);
+		case Array_Op::PUSH_BACK:
+			array.push_back(*operand());
 			break;
-		}
-		case Array_Op::PUSH_FRONT: {
-			const BorrowedVariant value = operand();
-			check_typed_store(emu, var_array, *value, "Array::push_front");
-			array.push_front(*value);
+		case Array_Op::PUSH_FRONT:
+			array.push_front(*operand());
 			break;
-		}
 		case Array_Op::POP_AT:
 			array.pop_at(idx);
 			break;
@@ -3738,21 +3569,12 @@ APICALL(api_array_ops) {
 		case Array_Op::POP_FRONT:
 			array.pop_front();
 			break;
-		case Array_Op::INSERT: {
-			const BorrowedVariant value = operand();
-			check_typed_store(emu, var_array, *value, "Array::insert");
-			array.insert(idx, *value);
+		case Array_Op::INSERT:
+			array.insert(idx, *operand());
 			break;
-		}
-		case Array_Op::ERASE: {
-			const BorrowedVariant value = operand();
-			if (is_container(variant_type(*value))) {
-				check_variant_walk(emu, var_array, "Array::erase");
-				check_variant_walk(emu, *value, "Array::erase");
-			}
-			array.erase(*value);
+		case Array_Op::ERASE:
+			array.erase(*operand());
 			break;
-		}
 		case Array_Op::RESIZE:
 			if (UNLIKELY(idx < 0 || idx > MAX_ARRAY_ELEMENTS)) {
 				ERR_PRINT("Array::resize(): Invalid size: " + itos(idx));
@@ -3763,10 +3585,12 @@ APICALL(api_array_ops) {
 		case Array_Op::CLEAR:
 			array.clear();
 			break;
-		case Array_Op::SORT:
-			check_ordered_walk(emu, &array, nullptr, 0, "Array::sort");
+		case Array_Op::SORT: {
+			const Variant *values[] = { &var_array };
+			check_ordered(emu, values, 1, "Array::sort");
 			array.sort();
 			break;
+		}
 		case Array_Op::FETCH_TO_VECTOR: {
 			CppVector<GuestVariant> *vec = machine.memory.memarray<CppVector<GuestVariant>>(vaddr, 1);
 			vec->resize(machine, array.size());
@@ -3777,12 +3601,7 @@ APICALL(api_array_ops) {
 		}
 		case Array_Op::HAS: {
 			auto *vp = machine.memory.memarray<GuestVariant>(vaddr, 1);
-			const BorrowedVariant value(emu, *vp);
-			if (is_container(variant_type(*value))) {
-				check_variant_walk(emu, var_array, "Array::has");
-				check_variant_walk(emu, *value, "Array::has");
-			}
-			const bool result = array.has(*value);
+			const bool result = array.has(*BorrowedVariant(emu, *vp));
 			vp->set(emu, result);
 			break;
 		}
@@ -3818,7 +3637,6 @@ APICALL(api_array_at) {
 	if (set_mode) {
 		throw_if_read_only(var_array, "Array::at (assignment)");
 		const BorrowedVariant value(emu, *vret);
-		check_typed_store(emu, var_array, *value, "Array::set");
 		internal::gdextension_interface_variant_set_indexed(
 				const_cast<Variant &>(var_array)._native_ptr(), index,
 				value->_native_ptr(), &valid, &oob);
@@ -4317,6 +4135,7 @@ APICALL(api_array_window_seek) {
 		st.base = base;
 		st.heap = n;
 	} else {
+		// The run in k's own sign, which is how the guest compares.
 		st.first = (k < 0 ? first - n : first);
 		st.count = count;
 		st.heap = 0;
@@ -4401,26 +4220,6 @@ APICALL(api_dict_ops) {
 		return bool(valid);
 	};
 
-	// Ops with a boxed key at vkey hash it
-	if (UNLIKELY(!emu.is_fully_unrestricted())) {
-		switch (op) {
-			case Dictionary_Op::GET:
-			case Dictionary_Op::SET:
-			case Dictionary_Op::GET_OR_DEFAULT:
-			case Dictionary_Op::HAS:
-			case Dictionary_Op::ERASE:
-			case Dictionary_Op::GET_OR_ADD:
-			case Dictionary_Op::OPERATE:
-			case Dictionary_Op::MERGE: {
-				const GuestVariant *key = machine.memory.memarray<GuestVariant>(vkey, 1);
-				if (variant_inline_payload_bytes(key->type) < 0)
-					check_variant_walk(emu, *BorrowedVariant(emu, *key), "Dictionary key");
-			} break;
-			default:
-				break;
-		}
-	}
-
 	switch (op) {
 		case Dictionary_Op::GET: {
 			PENALIZE(10'000);
@@ -4435,9 +4234,8 @@ APICALL(api_dict_ops) {
 			const GuestVariant *value = machine.memory.memarray<GuestVariant>(vaddr, 1);
 			const BorrowedVariant key_variant(emu, *key);
 			const BorrowedVariant value_variant(emu, *value);
-			check_typed_store(emu, var_dict, *value_variant, "Dictionary::set");
 			GDExtensionBool valid = false;
-			// The setter refuses read-only via `valid`
+			// The setter refuses read-only via `valid`; no separate check needed.
 			internal::gdextension_interface_variant_set_keyed(
 					const_cast<Variant &>(var_dict)._native_ptr(), key_variant->_native_ptr(),
 					value_variant->_native_ptr(), &valid);
@@ -4460,7 +4258,6 @@ APICALL(api_dict_ops) {
 			const InlineIntVariant key{ int64_t(vkey) };
 			const GuestVariant *value = machine.memory.memarray<GuestVariant>(vaddr, 1);
 			const BorrowedVariant value_variant(emu, *value);
-			check_typed_store(emu, var_dict, *value_variant, "Dictionary::set");
 			GDExtensionBool valid = false;
 			internal::gdextension_interface_variant_set_keyed(
 					const_cast<Variant &>(var_dict)._native_ptr(), key->_native_ptr(),
@@ -4742,9 +4539,7 @@ APICALL(api_string_ops) {
 	switch (op) {
 		case String_Op::APPEND: {
 			const unsigned *vother = machine.memory.memarray<const unsigned>(vaddr, 1);
-			const Variant &other = get_scoped_variant_or_throw(emu, *vother, "String::append");
-			check_variant_walk(emu, other, "String::append");
-			str += other.operator String();
+			str += get_scoped_variant_or_throw(emu, *vother, "String::append").operator String();
 			// str is a detached copy; assign back through a mutable slot.
 			emu.get_mutable_scoped_variant(str_idx) = string_variant_of_type(type, std::move(str));
 			break;
@@ -4781,7 +4576,6 @@ APICALL(api_string_ops) {
 		case String_Op::COMPARE: {
 			unsigned *vother = machine.memory.memarray<unsigned>(vaddr, 1);
 			const Variant &other = get_scoped_variant_or_throw(emu, *vother, "String::compare");
-			check_variant_walk(emu, other, "String::compare");
 			machine.set_result(str == other.operator String());
 			break;
 		}
@@ -4942,7 +4736,6 @@ APICALL(api_string_append) {
 	Variant &var = emu.get_mutable_scoped_variant(str_idx);
 
 	const Variant::Type type = variant_type(var);
-	check_variant_walk(emu, var, "String::append");
 	godot::String str = var.operator String();
 	str += String::utf8(strview.data(), strview.size());
 	var = string_variant_of_type(type, std::move(str));
@@ -5034,12 +4827,11 @@ APICALL(api_load) {
 	String godot_path;
 	if (path_len == ECALL_LOAD_PATH_IS_VARIANT) {
 		const GuestVariant *g_var = machine.memory.memarray<GuestVariant>(g_path, 1);
-		const BorrowedVariant path(emu, *g_var);
-		switch (variant_type(*path)) {
+		switch (g_var->type) {
 			case Variant::STRING:
 			case Variant::STRING_NAME:
 			case Variant::NODE_PATH:
-				godot_path = path->operator String();
+				godot_path = g_var->toVariant(emu).operator String();
 				break;
 			default:
 				ERR_PRINT("Resource path is not a string");
@@ -5086,7 +4878,6 @@ APICALL(api_variant_get) {
 
 	const BorrowedVariant subject(emu, *g_subject);
 	const BorrowedVariant key(emu, *g_key);
-	check_variant_walk(emu, *key, "Variant::get");
 
 	// Object subscripting is property access and must retain the same sandbox
 	// boundary as the named-property syscall.
@@ -5124,13 +4915,8 @@ APICALL(api_variant_set) {
 
 	const BorrowedVariant key(emu, *g_key);
 	const BorrowedVariant value(emu, *g_value);
-	check_variant_walk(emu, *key, "Variant::set");
 
 	const auto assign = [&](Variant &target) {
-		if (variant_type(target) == Variant::OBJECT)
-			check_variant_walk(emu, *value, "Variant::set");
-		else
-			check_typed_store(emu, target, *value, "Variant::set");
 		GDExtensionBool valid = false;
 		internal::gdextension_interface_variant_set(
 				target._native_ptr(), key->_native_ptr(), value->_native_ptr(), &valid);
@@ -5259,8 +5045,6 @@ APICALL(api_sandbox_add) {
 template <typename T, typename PA>
 static PA createPackedArrayFromGuestArray(Sandbox &emu, const Array& array)
 {
-	if constexpr (std::is_same_v<T, godot::String>)
-		check_variant_walk(emu, array, "PackedStringArray");
 	const size_t size = array.size();
 	PA packed_array;
 	packed_array.resize(size);
