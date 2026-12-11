@@ -99,6 +99,18 @@ void test_indentation() {
 	std::cout << "  ✓ Indentation test passed" << std::endl;
 }
 
+void test_crlf_blank_line_indentation() {
+	Lexer lf("func test():\n\n\tvar n := 1\n\n\t \n\treturn n\n");
+	Lexer crlf("func test():\r\n\r\n\tvar n := 1\r\n\r\n\t \r\n\treturn n\r\n");
+	const auto expected = lf.tokenize();
+	const auto actual = crlf.tokenize();
+	assert(actual.size() == expected.size());
+	for (size_t i = 0; i < expected.size(); i++) {
+		assert(actual[i].type == expected[i].type);
+		assert(actual[i].line == expected[i].line);
+	}
+}
+
 void test_operators() {
 	std::cout << "Testing operators..." << std::endl;
 
@@ -448,6 +460,7 @@ int main() {
 		test_basic_tokens();
 		test_contextual_uses_keyword();
 		test_indentation();
+		test_crlf_blank_line_indentation();
 		test_operators();
 		test_comparison_operators();
 		test_literals();

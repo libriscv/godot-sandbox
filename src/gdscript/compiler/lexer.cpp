@@ -372,7 +372,8 @@ void Lexer::handle_indent() {
 		advance();
 	}
 
-	if (is_at_end() || peek() == '\n' || peek() == '#') {
+	if (is_at_end() || peek() == '\n' || (peek() == '\r' && peek_next() == '\n') ||
+		peek() == '#') {
 		m_at_line_start = false;
 		return;
 	}
