@@ -241,10 +241,6 @@ void Sandbox::_bind_methods() {
 	ClassDB::bind_static_method("Sandbox", D_METHOD("has_feature_binary_translation"), &Sandbox::has_feature_binary_translation);
 
 	// Properties.
-	ClassDB::bind_method(D_METHOD("set", "name", "value"), &Sandbox::set);
-	ClassDB::bind_method(D_METHOD("get", "name"), &Sandbox::get);
-	ClassDB::bind_method(D_METHOD("get_property_list"), &Sandbox::get_property_list);
-
 	ClassDB::bind_method(D_METHOD("set_max_refs", "max"), &Sandbox::set_max_refs, DEFVAL(MAX_REFS));
 	ClassDB::bind_method(D_METHOD("get_max_refs"), &Sandbox::get_max_refs);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "references_max", PROPERTY_HINT_NONE, "Maximum objects and variants referenced by a sandbox call"), "set_max_refs", "get_max_refs");
@@ -2483,7 +2479,7 @@ bool Sandbox::set_property(const StringName &name, const Variant &value) {
 	return false;
 }
 
-bool Sandbox::get_property(const StringName &name, Variant &r_ret) {
+bool Sandbox::get_property(const StringName &name, Variant &r_ret) const {
 	for (const SandboxProperty &prop : m_properties) {
 		if (stringname_equals(prop.name(), name)) {
 			r_ret = prop.get(*this);
@@ -2526,7 +2522,7 @@ bool Sandbox::get_property(const StringName &name, Variant &r_ret) {
 		r_ret = get_restrictions();
 		return true;
 	} else if (stringname_equals(name, property_names[PROP_PROGRAM])) {
-		r_ret = get_program();
+		r_ret = m_program_data;
 		return true;
 	} else if (stringname_equals(name, property_names[PROP_MONITOR_HEAP_USAGE])) {
 		r_ret = get_heap_usage();
@@ -2583,31 +2579,20 @@ const SandboxProperty *Sandbox::find_property_or_null(const StringName &name) co
 	return nullptr;
 }
 
-Variant Sandbox::get(const StringName &name) {
-	Variant result;
-	if (get_property(name, result)) {
-		return result;
-	}
-	// Get as if it's on the underlying Node object
-	return Node::get(name);
+bool Sandbox::_get(const StringName &name, Variant &r_ret) const {
+	return get_property(name, r_ret);
 }
 
-void Sandbox::set(const StringName &name, const Variant &value) {
-	if (!set_property(name, value)) {
-		// Set as if it's on the underlying Node object
-		Node::set(name, value);
-	}
+bool Sandbox::_set(const StringName &name, const Variant &value) {
+	return set_property(name, value);
 }
 
-Array Sandbox::get_property_list() const {
-	Array arr;
-	// Sandboxed properties
+void Sandbox::_get_property_list(List<PropertyInfo> *p_list) const {
+	// An attached ELFScript lists the same properties.
+	if (Ref<ELFScript>(get_script()).is_valid()) {
+		return;
+	}
 	for (const SandboxProperty &prop : m_properties) {
-		Dictionary d;
-		d["name"] = prop.name();
-		d["type"] = prop.type();
-		d["hint"] = prop.hint();
-		d["hint_string"] = prop.hint_string();
 		uint32_t usage = prop.usage() != 0
 			? prop.usage()
 			: uint32_t(PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_SCRIPT_VARIABLE);
@@ -2616,20 +2601,8 @@ Array Sandbox::get_property_list() const {
 		} else {
 			usage &= ~uint32_t(PROPERTY_USAGE_NIL_IS_VARIANT);
 		}
-		d["usage"] = usage;
-		arr.push_back(d);
+		p_list->push_back(PropertyInfo(prop.type(), prop.name(), PropertyHint(prop.hint()), prop.hint_string(), usage));
 	}
-	// Our properties
-	for (const PropertyInfo &prop : this->create_sandbox_property_list()) {
-		Dictionary d;
-		d["name"] = prop.name;
-		d["type"] = prop.type;
-		d["usage"] = PROPERTY_USAGE_EDITOR | PROPERTY_USAGE_STORAGE | PROPERTY_USAGE_SCRIPT_VARIABLE;
-		arr.push_back(d);
-	}
-	// Node properties
-	arr.append_array(Node::get_property_list());
-	return arr;
 }
 
 bool SandboxProperty::set(Sandbox &sandbox, const Variant &value) {

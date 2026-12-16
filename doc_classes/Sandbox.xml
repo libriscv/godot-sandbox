@@ -108,13 +108,6 @@
 				Returns true when an in-process JIT backend is compiled in.
 			</description>
 		</method>
-		<method name="get">
-			<return type="Variant" />
-			<param index="0" name="name" type="StringName" />
-			<description>
-				Retrieves the value of a property by its name from the Sandbox.
-			</description>
-		</method>
 		<method name="get_coroutine_count" qualifiers="const">
 			<return type="int" />
 			<description>
@@ -169,13 +162,6 @@
 			<description>
 				Returns an Array of hotspots used for profiling.
 				Hotspots are functions or code segments that are frequently executed in the sandboxed program.
-			</description>
-		</method>
-		<method name="get_property_list" qualifiers="const">
-			<return type="Array" />
-			<description>
-				Returns a list of all properties available in the Sandbox, including properties that are
-				defined in the sandboxed program (by the program).
 			</description>
 		</method>
 		<method name="has_function" qualifiers="const">
@@ -304,15 +290,6 @@
 			<description>
 				Resumes the execution of the sandboxed program after it has been paused.
 				Does not work properly right now. Do not use.
-			</description>
-		</method>
-		<method name="set">
-			<return type="void" />
-			<param index="0" name="name" type="StringName" />
-			<param index="1" name="value" type="Variant" />
-			<description>
-				Sets the value of a property by its name in the Sandbox.
-				This can be used to modify properties of the sandboxed program or its environment.
 			</description>
 		</method>
 		<method name="set_argument_registers">

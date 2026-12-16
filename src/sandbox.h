@@ -43,6 +43,11 @@ protected:
 
 	String _to_string() const;
 
+	// Access by name, including the properties the loaded program declares.
+	bool _set(const StringName &name, const Variant &value);
+	bool _get(const StringName &name, Variant &r_ret) const;
+	void _get_property_list(List<PropertyInfo> *p_list) const;
+
 public:
 	enum class ArgumentABI : uint8_t {
 		CONFIGURED,
@@ -812,21 +817,7 @@ public:
 	/// @brief Get a property from the sandbox.
 	/// @param name The name of the property.
 	/// @param r_ret The current value of the property.
-	bool get_property(const StringName &name, Variant &r_ret);
-
-	/// @brief Get a property from the sandbox.
-	/// @param name The name of the property.
-	/// @return The current value of the property.
-	Variant get(const StringName &name);
-
-	/// @brief Set a property in the sandbox.
-	/// @param name The name of the property.
-	/// @param value The new value to set.
-	void set(const StringName &name, const Variant &value);
-
-	/// @brief Get a list of properties.
-	/// @return The list of properties.
-	Array get_property_list() const;
+	bool get_property(const StringName &name, Variant &r_ret) const;
 
 	/// @brief Find a property in the sandbox, or return null if it does not exist.
 	/// @param name The name of the property.
