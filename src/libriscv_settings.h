@@ -22,6 +22,7 @@
 #define RISCV_THREADED
 /* #undef RISCV_TAILCALL_DISPATCH */
 /* #undef RISCV_LIBTCC */
+#define RISCV_DYNCALL_PC
 
 /*
  * Version information.

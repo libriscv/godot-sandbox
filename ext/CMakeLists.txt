@@ -7,6 +7,7 @@ add_subdirectory(godot-cpp)
 option(RISCV_32I "" OFF)
 option(RISCV_MEMORY_TRAPS "" OFF)
 option(RISCV_EXT_V "" ON)
+option(RISCV_DYNCALL_PC "" ON)
 
 # libriscv's asmjit back-end is written against asmjit's universal compiler,
 # which only has a code generator for x86-64 and AArch64. Everywhere else
